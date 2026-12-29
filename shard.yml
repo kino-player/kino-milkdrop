@@ -1,0 +1,15 @@
+name: kino-milkdrop
+version: 0.1.0
+description: Pure-Crystal MilkDrop (.milk) audio visualizer shard transforming any Kino audio stream into a live Garnet GPU texture
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+dependencies:
+  kino:
+    github: kino-cr/kino
+    branch: main
+  garnet-graphics:
+    github: garnet-engine/garnet-graphics
+    branch: main
