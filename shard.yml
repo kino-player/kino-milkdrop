@@ -8,8 +8,8 @@ authors:
 
 dependencies:
   kino:
-    github: kino-cr/kino
+    github: kino-player/kino
     branch: main
   garnet-graphics:
-    github: garnet-engine/garnet-graphics
+    github: garnet-engine/graphics
     branch: main
