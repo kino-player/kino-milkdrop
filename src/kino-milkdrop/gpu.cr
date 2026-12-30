@@ -345,6 +345,23 @@ module Milkdrop
       height : Int32,
     ) : Nil
       white_mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(Garnet::Graphics::Drawing.white))
+      inv_h = 1.0_f32 / {height.to_f32, 1_f32}.max
+      aspect_f = aspect_y.to_f32
+
+      # Batch all custom shape fills and borders across all 4 shapes & all instances
+      # into at most 2 meshes (SourceOver + Additive), avoiding per-instance GPU
+      # VertexTint texture allocations (which previously caused thousands of
+      # Metal::Device#new_texture calls/sec on instanced presets).
+      fill_pos_over = [] of Float32
+      fill_uvs_over = [] of Float32
+      fill_cols_over = [] of UInt32
+      fill_idx_over = [] of UInt32
+
+      fill_pos_add = [] of Float32
+      fill_uvs_add = [] of Float32
+      fill_cols_add = [] of UInt32
+      fill_idx_add = [] of UInt32
+
       4.times do |idx|
         s = preset.custom_shapes[idx]
         next unless s.enabled
@@ -369,7 +386,7 @@ module Milkdrop
           pf.run(@ctx) unless pf.empty?
 
           sides = @ctx.get(@s_sides).round.to_i.clamp(3, 64)
-          blend = @ctx.get(@s_additive) >= 0.5 ? Garnet::Graphics::DirectBlend::Additive : Garnet::Graphics::DirectBlend::SourceOver
+          additive = @ctx.get(@s_additive) >= 0.5
           thick = @ctx.get(@s_thick) >= 0.5
           cx = @ctx.get(@s_x).to_f32
           cy = (1.0 - @ctx.get(@s_y)).to_f32
@@ -380,12 +397,13 @@ module Milkdrop
           a1 = @ctx.get(@s_a).clamp(0.0, 1.0)
           a2 = @ctx.get(@s_a2).clamp(0.0, 1.0)
 
-          if rad_y > 0.001_f32 && (a1 > 0.005 || a2 > 0.005)
-            pos = Array(Float32).new((sides + 1) * 2)
-            uvs = Array(Float32).new((sides + 1) * 2)
-            cols = Array(UInt32).new(sides + 1)
-            indices = Array(UInt32).new(sides * 3)
+          pos = additive ? fill_pos_add : fill_pos_over
+          uvs = additive ? fill_uvs_add : fill_uvs_over
+          cols = additive ? fill_cols_add : fill_cols_over
+          indices = additive ? fill_idx_add : fill_idx_over
 
+          if rad_y > 0.001_f32 && (a1 > 0.005 || a2 > 0.005)
+            vbase = cols.size.to_u32
             c_center = pack_rgba(@ctx.get(@s_r), @ctx.get(@s_g), @ctx.get(@s_b), a1)
             c_edge = pack_rgba(@ctx.get(@s_r2), @ctx.get(@s_g2), @ctx.get(@s_b2), a2)
 
@@ -401,37 +419,89 @@ module Milkdrop
               pos << vx << vy
               uvs << 0.5_f32 << 0.5_f32
               cols << c_edge
-              v_cur = (k + 1).to_u32
-              v_nxt = (k + 1 == sides ? 1 : k + 2).to_u32
-              indices << 0_u32 << v_cur << v_nxt
+              v_cur = vbase + (k + 1).to_u32
+              v_nxt = vbase + (k + 1 == sides ? 1 : k + 2).to_u32
+              indices << vbase << v_cur << v_nxt
             end
-
-            vt = Garnet::Graphics::VertexTint.new(cols)
-            temp_textures << vt.texture
-            mesh = Garnet::Graphics::Mesh.new(
-              Garnet::Graphics::Stream(Float32).new(pos),
-              Garnet::Graphics::Stream(Float32).new(uvs),
-              Garnet::Graphics::Stream(UInt32).new(indices),
-              vt,
-            )
-            temp_meshes << mesh
-            draws << Garnet::Graphics::Draw.new(mesh, white_mat, proj, blend, transient: true)
           end
 
           ba = @ctx.get(@s_border_a).clamp(0.0, 1.0)
           if rad_y > 0.001_f32 && ba > 0.005
             bc = pack_rgba(@ctx.get(@s_border_r), @ctx.get(@s_border_g), @ctx.get(@s_border_b), ba)
-            pts = Array(Tuple(Float32, Float32, UInt32)).new(sides + 1)
+            hw = (thick ? 2.5_f32 : 1.25_f32) * inv_h
             step = (Math::PI * 2.0) / sides.to_f64
-            (sides + 1).times do |k|
-              theta = ang0 + (k % sides) * step
-              pts << {cx + Math.cos(theta).to_f32 * rad_x, cy + Math.sin(theta).to_f32 * rad_y, bc}
+            sides.times do |k|
+              t0 = ang0 + k * step
+              t1 = ang0 + ((k + 1) % sides) * step
+              x0 = cx + Math.cos(t0).to_f32 * rad_x
+              y0 = cy + Math.sin(t0).to_f32 * rad_y
+              x1 = cx + Math.cos(t1).to_f32 * rad_x
+              y1 = cy + Math.sin(t1).to_f32 * rad_y
+              dx = (x1 - x0) / {aspect_f, 0.01_f32}.max
+              dy = y1 - y0
+              len = Math.sqrt(dx * dx + dy * dy)
+              next if len < 1e-6_f32 || len > 1.5_f32
+              nx = (-dy / len) * hw * aspect_f
+              ny = (dx / len) * hw
+              vbase = cols.size.to_u32
+              pos << (x0 + nx) << (y0 + ny) << (x0 - nx) << (y0 - ny) << (x1 + nx) << (y1 + ny) << (x1 - nx) << (y1 - ny)
+              8.times { uvs << 0.5_f32 }
+              4.times { cols << bc }
+              indices << vbase << (vbase + 1_u32) << (vbase + 2_u32)
+              indices << (vbase + 1_u32) << (vbase + 3_u32) << (vbase + 2_u32)
             end
-            hw = (thick ? 2.5_f32 : 1.25_f32) / {height.to_f32, 1_f32}.max
-            append_gpu_ribbon(draws, temp_meshes, temp_textures, proj, pts, hw, aspect_y.to_f32, blend)
           end
         end
       end
+
+      emit_batched_colored_mesh(draws, temp_meshes, temp_textures, white_mat, proj,
+        fill_pos_over, fill_uvs_over, fill_cols_over, fill_idx_over, Garnet::Graphics::DirectBlend::SourceOver)
+      emit_batched_colored_mesh(draws, temp_meshes, temp_textures, white_mat, proj,
+        fill_pos_add, fill_uvs_add, fill_cols_add, fill_idx_add, Garnet::Graphics::DirectBlend::Additive)
+    end
+
+    private def emit_batched_colored_mesh(
+      draws : Array(Garnet::Graphics::Draw),
+      temp_meshes : Array(Garnet::Graphics::Mesh),
+      temp_textures : Array(Garnet::Graphics::Texture),
+      white_mat : Garnet::Graphics::Material,
+      proj : Garnet::Math::Mat4,
+      pos : Array(Float32),
+      uvs : Array(Float32),
+      cols : Array(UInt32),
+      indices : Array(UInt32),
+      blend : Garnet::Graphics::DirectBlend,
+    ) : Nil
+      return if indices.empty?
+
+      first_col = cols[0]
+      uniform_color = cols.all? { |c| c == first_col }
+      if uniform_color
+        mesh = Garnet::Graphics::Mesh.new(
+          Garnet::Graphics::Stream(Float32).new(pos),
+          Garnet::Graphics::Stream(Float32).new(uvs),
+          Garnet::Graphics::Stream(UInt32).new(indices),
+        )
+        tint = Garnet::Color.new(
+          ((first_col >> 24) & 255).to_f32 / 255.0_f32,
+          ((first_col >> 16) & 255).to_f32 / 255.0_f32,
+          ((first_col >> 8) & 255).to_f32 / 255.0_f32,
+          (first_col & 255).to_f32 / 255.0_f32,
+        )
+        mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(Garnet::Graphics::Drawing.white), tint: tint)
+      else
+        vt = Garnet::Graphics::VertexTint.new(cols)
+        temp_textures << vt.texture
+        mesh = Garnet::Graphics::Mesh.new(
+          Garnet::Graphics::Stream(Float32).new(pos),
+          Garnet::Graphics::Stream(Float32).new(uvs),
+          Garnet::Graphics::Stream(UInt32).new(indices),
+          vt,
+        )
+        mat = white_mat
+      end
+      temp_meshes << mesh
+      draws << Garnet::Graphics::Draw.new(mesh, mat, proj, blend, transient: true)
     end
 
     private def append_gpu_custom_waves(
