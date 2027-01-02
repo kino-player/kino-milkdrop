@@ -108,10 +108,12 @@ module Milkdrop
     property darken : Bool = false
     property tex_wrap : Bool = true
 
-    # Equations
+    # Equations & Shaders
     property per_frame_init_code : String = ""
     property per_frame_code : String = ""
     property per_pixel_code : String = ""
+    property warp_shader_code : String = ""
+    property comp_shader_code : String = ""
 
     # Custom waves (0..3) and custom shapes (0..3)
     getter custom_waves : Array(CustomWaveDef)
@@ -152,6 +154,8 @@ module Milkdrop
       pf_init_lines = [] of Tuple(Int32, String)
       pf_lines = [] of Tuple(Int32, String)
       pp_lines = [] of Tuple(Int32, String)
+      warp_lines = [] of Tuple(Int32, String)
+      comp_lines = [] of Tuple(Int32, String)
       wave_init_lines = Array.new(4) { [] of Tuple(Int32, String) }
       wave_pf_lines = Array.new(4) { [] of Tuple(Int32, String) }
       wave_pp_lines = Array.new(4) { [] of Tuple(Int32, String) }
@@ -169,7 +173,7 @@ module Milkdrop
         # MilkDrop 2 prefixes shader/code lines with a leading backtick
         val = val.lchop('`') if val.starts_with?('`')
 
-        # Numbered equation lines
+        # Numbered equation & shader lines
         if key.starts_with?("per_frame_init_")
           if n = key[15..].to_i?
             pf_init_lines << {n, val}
@@ -185,6 +189,16 @@ module Milkdrop
             pp_lines << {n, val}
           end
           next
+        elsif key.starts_with?("warp_")
+          if n = key[5..].to_i?
+            warp_lines << {n, val}
+            next
+          end
+        elsif key.starts_with?("comp_")
+          if n = key[5..].to_i?
+            comp_lines << {n, val}
+            next
+          end
         elsif key.starts_with?("wavecode_")
           apply_wavecode(preset, key, val)
           next
@@ -209,6 +223,8 @@ module Milkdrop
       preset.per_frame_init_code = join_code(pf_init_lines)
       preset.per_frame_code = join_code(pf_lines)
       preset.per_pixel_code = join_code(pp_lines)
+      preset.warp_shader_code = join_code(warp_lines)
+      preset.comp_shader_code = join_code(comp_lines)
 
       4.times do |i|
         preset.custom_waves[i].init_code = join_code(wave_init_lines[i])

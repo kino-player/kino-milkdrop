@@ -84,6 +84,90 @@ describe Milkdrop do
       preset.custom_shapes[0].enabled.should be_true
       preset.custom_shapes[0].sides.should eq(6)
     end
+
+    it "parses warp_ and comp_ HLSL shader blocks" do
+      milk = <<-MILK
+        [preset00]
+        fDecay=0.95
+        warp_1=`shader_body
+        warp_2=`{
+        warp_3=`    ret = tex2D(sampler_main, uv).xyz * 0.96;
+        warp_4=`}
+        comp_1=`shader_body
+        comp_2=`{
+        comp_3=`    ret = GetPixel(uv) + GetBlur1(uv) * 0.4;
+        comp_4=`}
+      MILK
+
+      preset = Milkdrop::Preset.parse(milk, name: "Shader Preset")
+      preset.warp_shader_code.should contain("tex2D(sampler_main, uv)")
+      preset.comp_shader_code.should contain("GetBlur1(uv)")
+    end
+  end
+
+  describe Milkdrop::Shader do
+    it "executes warp_ and comp_ HLSL shaders and measurably alters rendered frames" do
+      base_milk = <<-MILK
+        [preset00]
+        fDecay=0.95
+        fWaveAlpha=0.9
+        nWaveMode=6
+        wave_r=0.2
+        wave_g=0.8
+        wave_b=0.2
+      MILK
+
+      warp_milk = base_milk + <<-MILK
+        warp_1=`shader_body
+        warp_2=`{
+        warp_3=`    float3 c = tex2D(sampler_main, uv).xyz;
+        warp_4=`    ret = c * 0.95 + float3(0.4, 0.0, 0.0) * saturate(1.0 - rad * 0.5);
+        warp_5=`}
+      MILK
+
+      comp_milk = base_milk + <<-MILK
+        comp_1=`shader_body
+        comp_2=`{
+        comp_3=`    float3 base = GetPixel(uv);
+        comp_4=`    float3 blur = GetBlur1(uv);
+        comp_5=`    ret = saturate(1.0 - base + blur * 0.25);
+        comp_6=`}
+      MILK
+
+      analyzer = Milkdrop::AudioAnalyzer.new
+      pcm = Slice(Float32).new(1024 * 2)
+      1024.times do |i|
+        v = Math.sin(2.0 * Math::PI * 220.0 * i / 48_000.0).to_f32
+        pcm[i * 2] = v
+        pcm[i * 2 + 1] = v
+      end
+      analyzer.push_stereo(pcm, 1024)
+      analyzer.analyze(1.0 / 60.0)
+
+      viz_base = Milkdrop::Visualizer.new(64, 48, preset: Milkdrop::Preset.parse(base_milk, name: "Base"), auto_cycle: false)
+      viz_warp = Milkdrop::Visualizer.new(64, 48, preset: Milkdrop::Preset.parse(warp_milk, name: "Warp"), auto_cycle: false)
+      viz_comp = Milkdrop::Visualizer.new(64, 48, preset: Milkdrop::Preset.parse(comp_milk, name: "Comp"), auto_cycle: false)
+
+      3.times do
+        viz_base.update(1.0 / 60.0, analyzer)
+        viz_warp.update(1.0 / 60.0, analyzer)
+        viz_comp.update(1.0 / 60.0, analyzer)
+      end
+
+      base_px = viz_base.pixels
+      warp_px = viz_warp.pixels
+      comp_px = viz_comp.pixels
+
+      # Warp shader injects strong red channel relative to base
+      base_r = (0...(base_px.size // 4)).sum { |i| base_px[i * 4].to_f64 } / (base_px.size // 4)
+      warp_r = (0...(warp_px.size // 4)).sum { |i| warp_px[i * 4].to_f64 } / (warp_px.size // 4)
+      warp_r.should be > base_r + 80.0
+
+      # Comp shader inverts the dark background (0 -> ~255) and blends GetBlur1
+      base_luma = (0...(base_px.size // 4)).sum { |i| base_px[i * 4].to_f64 + base_px[i * 4 + 1].to_f64 + base_px[i * 4 + 2].to_f64 } / (base_px.size // 4)
+      comp_luma = (0...(comp_px.size // 4)).sum { |i| comp_px[i * 4].to_f64 + comp_px[i * 4 + 1].to_f64 + comp_px[i * 4 + 2].to_f64 } / (comp_px.size // 4)
+      comp_luma.should be > base_luma + 400.0
+    end
   end
 
   describe Milkdrop::AudioAnalyzer do

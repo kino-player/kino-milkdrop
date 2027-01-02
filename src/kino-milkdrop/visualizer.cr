@@ -1,6 +1,7 @@
 require "garnet-graphics"
 require "./analyzer"
 require "./eel"
+require "./shader"
 require "./preset"
 
 module Milkdrop
@@ -33,6 +34,8 @@ module Milkdrop
     @wave_pps : Array(EEL::Program) = Array.new(4) { EEL::Program.new([] of EEL::Inst) }
     @shape_inits : Array(EEL::Program) = Array.new(4) { EEL::Program.new([] of EEL::Inst) }
     @shape_pfs : Array(EEL::Program) = Array.new(4) { EEL::Program.new([] of EEL::Inst) }
+    @warp_shader : Shader::Program = Shader.compile("")
+    @comp_shader : Shader::Program = Shader.compile("")
 
     # Pre-resolved EEL variable slot IDs (zero hash lookups per frame)
     @s_time = 0; @s_frame = 0; @s_fps = 0; @s_progress = 0
@@ -62,9 +65,10 @@ module Milkdrop
     @mesh_u : Slice(Float32)
     @mesh_v : Slice(Float32)
 
-    # Double-buffered RGBA8 framebuffers
+    # Double-buffered RGBA8 framebuffers + optional composite shader output
     @front : Bytes
     @back : Bytes
+    @comp_out : Bytes
 
     # Playback / audio attenuation state
     @time : Float64 = 0.0
@@ -92,6 +96,7 @@ module Milkdrop
 
       @front = Bytes.new(@width * @height * 4, 0_u8)
       @back = Bytes.new(@width * @height * 4, 0_u8)
+      @comp_out = Bytes.new(@width * @height * 4, 0_u8)
       @mesh_u = Slice(Float32).new((MESH_X + 1) * (MESH_Y + 1), 0.0_f32)
       @mesh_v = Slice(Float32).new((MESH_X + 1) * (MESH_Y + 1), 0.0_f32)
 
@@ -115,7 +120,7 @@ module Milkdrop
     end
 
     def pixels : Bytes
-      @front
+      @comp_shader.empty? ? @front : @comp_out
     end
 
     # Resizes the internal framebuffer and Garnet `StreamingTexture` to match the
@@ -149,6 +154,7 @@ module Milkdrop
       @height = nh
       @front = new_front
       @back = Bytes.new(nw * nh * 4, 0_u8)
+      @comp_out = Bytes.new(nw * nh * 4, 0_u8)
       @streaming_texture = Garnet::Graphics::StreamingTexture.new(
         @width,
         @height,
@@ -313,7 +319,12 @@ module Milkdrop
       )
 
       # 4. Feedback warp pass from @front -> @back
-      render_warp_feedback(preset, pf_decay)
+      if @warp_shader.empty?
+        render_warp_feedback(preset, pf_decay)
+      else
+        seed_shader_uniforms(@warp_shader, fps, raw_bass, raw_mid, raw_treb, aspect_x, aspect_y)
+        render_warp_shader(preset)
+      end
 
       # Swap buffers so @front holds the warped frame
       @front, @back = @back, @front
@@ -334,7 +345,14 @@ module Milkdrop
       # 9. Post-processing (solarize / invert)
       apply_post_fx(preset) if preset.invert || preset.solarize
 
-      @streaming_texture.update(@front)
+      # 10. Composite shader pass (@front -> @comp_out, preserving @front for feedback)
+      if @comp_shader.empty?
+        @streaming_texture.update(@front)
+      else
+        seed_shader_uniforms(@comp_shader, fps, raw_bass, raw_mid, raw_treb, aspect_x, aspect_y)
+        render_comp_shader(preset)
+        @streaming_texture.update(@comp_out)
+      end
     end
 
     private def compile_active_preset! : Nil
@@ -345,6 +363,8 @@ module Milkdrop
       @pf_init = EEL.compile(preset.per_frame_init_code, @ctx)
       @pf_prog = EEL.compile(preset.per_frame_code, @ctx)
       @pp_prog = EEL.compile(preset.per_pixel_code, @ctx)
+      @warp_shader = Shader.compile(preset.warp_shader_code)
+      @comp_shader = Shader.compile(preset.comp_shader_code)
 
       4.times do |i|
         w = preset.custom_waves[i]
@@ -690,6 +710,160 @@ module Milkdrop
             end
             py += 1
           end
+        end
+      end
+    end
+
+    private def seed_shader_uniforms(
+      prog : Shader::Program,
+      fps : Float64,
+      raw_bass : Float64,
+      raw_mid : Float64,
+      raw_treb : Float64,
+      aspect_x : Float64,
+      aspect_y : Float64,
+    ) : Nil
+      ctx = prog.ctx
+      t = @time.to_f32
+      ctx.set(prog.s_time, Shader::Vec4.scalar(t))
+      ctx.set(prog.s_frame, Shader::Vec4.scalar(@frame_count.to_f32))
+      ctx.set(prog.s_fps, Shader::Vec4.scalar(fps.to_f32))
+      ctx.set(prog.s_progress, Shader::Vec4.scalar((@preset_time / @cycle_interval).clamp(0.0, 1.0).to_f32))
+      ctx.set(prog.s_bass, Shader::Vec4.scalar(raw_bass.to_f32))
+      ctx.set(prog.s_mid, Shader::Vec4.scalar(raw_mid.to_f32))
+      ctx.set(prog.s_treb, Shader::Vec4.scalar(raw_treb.to_f32))
+      ctx.set(prog.s_bass_att, Shader::Vec4.scalar(@bass_avg.to_f32))
+      ctx.set(prog.s_mid_att, Shader::Vec4.scalar(@mid_avg.to_f32))
+      ctx.set(prog.s_treb_att, Shader::Vec4.scalar(@treb_avg.to_f32))
+      ax = aspect_x.to_f32
+      ay = aspect_y.to_f32
+      ctx.set(prog.s_aspect, Shader::Vec4.v4(ax, ay, 1.0_f32 / ax, 1.0_f32 / ay))
+      wf = @width.to_f32
+      hf = @height.to_f32
+      ctx.set(prog.s_texsize, Shader::Vec4.v4(wf, hf, 1.0_f32 / wf, 1.0_f32 / hf))
+      ctx.set(prog.s_roam_cos, Shader::Vec4.v4(
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.31_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.43_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.57_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.71_f32),
+      ))
+      ctx.set(prog.s_roam_sin, Shader::Vec4.v4(
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.31_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.43_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.57_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.71_f32),
+      ))
+      ctx.set(prog.s_slow_roam_cos, Shader::Vec4.v4(
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.07_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.11_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.13_f32),
+        0.5_f32 + 0.5_f32 * Math.cos(t * 0.17_f32),
+      ))
+      ctx.set(prog.s_slow_roam_sin, Shader::Vec4.v4(
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.07_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.11_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.13_f32),
+        0.5_f32 + 0.5_f32 * Math.sin(t * 0.17_f32),
+      ))
+      ctx.set(prog.s_hue_shader, Shader::Vec4.v4(1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32))
+      32.times { |i| ctx.set(prog.q_slots[i], Shader::Vec4.scalar(@ctx.get(@q_slots[i]).to_f32)) }
+    end
+
+    private def render_warp_shader(preset : Preset) : Nil
+      w = @width
+      h = @height
+      inv_w = 1.0_f32 / {w - 1, 1}.max.to_f32
+      inv_h = 1.0_f32 / {h - 1, 1}.max.to_f32
+      cols = MESH_X + 1
+      dst = @back.to_unsafe
+
+      env = Shader::SampleEnv.new(@front, w, h, preset.tex_wrap)
+      env.prepare_blurs!(@warp_shader.uses_blur1?, @warp_shader.uses_blur2?, @warp_shader.uses_blur3?)
+
+      MESH_Y.times do |gy|
+        y0 = (gy * h) // MESH_Y
+        y1 = ((gy + 1) * h) // MESH_Y
+        row_h = {y1 - y0, 1}.max
+        inv_rh = 1.0_f32 / row_h.to_f32
+        row0 = gy * cols
+        row1 = (gy + 1) * cols
+
+        MESH_X.times do |gx|
+          x0 = (gx * w) // MESH_X
+          x1 = ((gx + 1) * w) // MESH_X
+          col_w = {x1 - x0, 1}.max
+          inv_cw = 1.0_f32 / col_w.to_f32
+
+          u00 = @mesh_u[row0 + gx]; v00 = @mesh_v[row0 + gx]
+          u10 = @mesh_u[row0 + gx + 1]; v10 = @mesh_v[row0 + gx + 1]
+          u01 = @mesh_u[row1 + gx]; v01 = @mesh_v[row1 + gx]
+          u11 = @mesh_u[row1 + gx + 1]; v11 = @mesh_v[row1 + gx + 1]
+
+          py = y0
+          while py < y1
+            ty = (py - y0).to_f32 * inv_rh
+            ul = u00 + (u01 - u00) * ty
+            vl = v00 + (v01 - v00) * ty
+            ur = u10 + (u11 - u10) * ty
+            vr = v10 + (v11 - v10) * ty
+            du = (ur - ul) * inv_cw
+            dv = (vr - vl) * inv_cw
+            u = ul
+            v = vl
+
+            v_orig = py.to_f32 * inv_h
+            dy_c = (v_orig - 0.5_f32) * 2.0_f32
+            row_off = py * w
+            px = x0
+            while px < x1
+              u_orig = px.to_f32 * inv_w
+              dx_c = (u_orig - 0.5_f32) * 2.0_f32
+              rad = Math.sqrt(dx_c * dx_c + dy_c * dy_c)
+              ang = Math.atan2(dy_c, dx_c)
+
+              ret = @warp_shader.eval_pixel(env, u, v, u_orig, v_orig, rad, ang)
+              di = (row_off + px) * 4
+              dst[di] = ((ret.x.finite? ? ret.x : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+              dst[di + 1] = ((ret.y.finite? ? ret.y : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+              dst[di + 2] = ((ret.z.finite? ? ret.z : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+              dst[di + 3] = 255_u8
+
+              u += du
+              v += dv
+              px += 1
+            end
+            py += 1
+          end
+        end
+      end
+    end
+
+    private def render_comp_shader(preset : Preset) : Nil
+      w = @width
+      h = @height
+      inv_w = 1.0_f32 / {w - 1, 1}.max.to_f32
+      inv_h = 1.0_f32 / {h - 1, 1}.max.to_f32
+      dst = @comp_out.to_unsafe
+
+      env = Shader::SampleEnv.new(@front, w, h, preset.tex_wrap)
+      env.prepare_blurs!(@comp_shader.uses_blur1?, @comp_shader.uses_blur2?, @comp_shader.uses_blur3?)
+
+      h.times do |py|
+        v = py.to_f32 * inv_h
+        dy_c = (v - 0.5_f32) * 2.0_f32
+        row_off = py * w
+        w.times do |px|
+          u = px.to_f32 * inv_w
+          dx_c = (u - 0.5_f32) * 2.0_f32
+          rad = Math.sqrt(dx_c * dx_c + dy_c * dy_c)
+          ang = Math.atan2(dy_c, dx_c)
+
+          ret = @comp_shader.eval_pixel(env, u, v, u, v, rad, ang)
+          di = (row_off + px) * 4
+          dst[di] = ((ret.x.finite? ? ret.x : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+          dst[di + 1] = ((ret.y.finite? ? ret.y : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+          dst[di + 2] = ((ret.z.finite? ? ret.z : 0.0_f32).clamp(0.0_f32, 1.0_f32) * 255.0_f32).to_u8
+          dst[di + 3] = 255_u8
         end
       end
     end
