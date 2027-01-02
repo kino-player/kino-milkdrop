@@ -37,8 +37,10 @@ module Milkdrop
     @shape_pfs : Array(EEL::Program) = Array.new(4) { EEL::Program.new([] of EEL::Inst) }
     @warp_shader : Shader::Program = Shader.compile("")
     @comp_shader : Shader::Program = Shader.compile("")
+    @cpu_shaders_compiled : Bool = false
     @gpu_warp_shader : GpuShader::Compiled? = nil
     @gpu_comp_shader : GpuShader::Compiled? = nil
+    @gpu_prewarmed_next_idx : Int32 = -1
     @gpu_warp_failed : Bool = false
     @gpu_comp_failed : Bool = false
     @shader_rng = Random.new(0x1337_5EED_u64)
@@ -326,6 +328,8 @@ module Milkdrop
         aspect_x, aspect_y,
       )
 
+      ensure_cpu_shaders_compiled!
+
       # 4. Feedback warp pass from @front -> @back
       if @warp_shader.empty?
         render_warp_feedback(preset, pf_decay)
@@ -363,6 +367,14 @@ module Milkdrop
       end
     end
 
+    private def ensure_cpu_shaders_compiled! : Nil
+      return if @cpu_shaders_compiled
+      @cpu_shaders_compiled = true
+      preset = current_preset
+      @warp_shader = Shader.compile(preset.warp_shader_code)
+      @comp_shader = Shader.compile(preset.comp_shader_code)
+    end
+
     private def compile_active_preset! : Nil
       preset = current_preset
       @ctx = EEL::Context.new
@@ -371,12 +383,12 @@ module Milkdrop
       @pf_init = EEL.compile(preset.per_frame_init_code, @ctx)
       @pf_prog = EEL.compile(preset.per_frame_code, @ctx)
       @pp_prog = EEL.compile(preset.per_pixel_code, @ctx)
-      @warp_shader = Shader.compile(preset.warp_shader_code)
-      @comp_shader = Shader.compile(preset.comp_shader_code)
+      @cpu_shaders_compiled = false
       @gpu_warp_shader = GpuShader.compile(preset.warp_shader_code, is_warp: true, name: "md_warp_#{preset.name.hash}")
       @gpu_comp_shader = GpuShader.compile(preset.comp_shader_code, is_warp: false, name: "md_comp_#{preset.name.hash}")
       @gpu_warp_failed = false
       @gpu_comp_failed = false
+      @gpu_prewarmed_next_idx = -1
       @rand_preset = {
         @shader_rng.rand.to_f32,
         @shader_rng.rand.to_f32,

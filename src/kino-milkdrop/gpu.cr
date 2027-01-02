@@ -121,7 +121,7 @@ module Milkdrop
       warp_shader_used = false
       if prev
         ensure_gpu_warp_topology!
-        if (warp_sh = @gpu_warp_shader) && !@gpu_warp_failed
+        if (warp_sh = @gpu_warp_shader) && !@gpu_warp_failed && gpu_shader_ready?(renderer, warp_sh)
           # Raw unwrapped UVs so the GPU fragment shader handles wrap/clamp cleanly without seam artifacts
           raw_uvs = Array(Float32).new(@mesh_u.size * 2)
           @mesh_u.size.times do |i|
@@ -228,7 +228,7 @@ module Milkdrop
       # 8. Optional GPU comp_ post-process shader (renders into separate @gpu_comp_tex
       # so it never pollutes next frame's warp feedback buffer)
       output_tex = dest
-      if (comp_sh = @gpu_comp_shader) && !@gpu_comp_failed
+      if (comp_sh = @gpu_comp_shader) && !@gpu_comp_failed && gpu_shader_ready?(renderer, comp_sh)
         begin
           comp_tex = ensure_gpu_comp_texture!(renderer, w, h)
           blur_atlas = comp_sh.uses_blur? ? update_gpu_blur_atlas(renderer, dest, w, h, comp_sh.uses_blur1?, comp_sh.uses_blur2?, comp_sh.uses_blur3?) : nil
@@ -249,9 +249,41 @@ module Milkdrop
         end
       end
 
+      # Proactively pre-warm the next preset's GPU shaders in the background so
+      # switching presets has zero shader-compilation hitch on frame 0.
+      prewarm_next_preset_gpu!(renderer)
+
       mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(output_tex), @gpu_linear_sampler)
       @gpu_material = mat
       mat
+    end
+
+    private def gpu_shader_ready?(renderer : Garnet::Graphics::DrawingRenderer, sh : GpuShader::Compiled) : Bool
+      if renderer.responds_to?(:prepare_fragment_2d)
+        blur_ok = !sh.uses_blur? || renderer.prepare_fragment_2d(GpuShader.blur_downsample_fragment)
+        sh_ok = renderer.prepare_fragment_2d(sh.fragment)
+        blur_ok && sh_ok
+      else
+        true
+      end
+    end
+
+    private def prewarm_next_preset_gpu!(renderer : Garnet::Graphics::DrawingRenderer) : Nil
+      return unless renderer.responds_to?(:prepare_fragment_2d)
+      return if @presets.size <= 1
+      next_idx = (@preset_index + 1) % @presets.size
+      return if @gpu_prewarmed_next_idx == next_idx
+      @gpu_prewarmed_next_idx = next_idx
+
+      nxt = @presets[next_idx]
+      if wsh = GpuShader.compile(nxt.warp_shader_code, is_warp: true, name: "md_warp_#{nxt.name.hash}")
+        renderer.prepare_fragment_2d(GpuShader.blur_downsample_fragment) if wsh.uses_blur?
+        renderer.prepare_fragment_2d(wsh.fragment)
+      end
+      if csh = GpuShader.compile(nxt.comp_shader_code, is_warp: false, name: "md_comp_#{nxt.name.hash}")
+        renderer.prepare_fragment_2d(GpuShader.blur_downsample_fragment) if csh.uses_blur?
+        renderer.prepare_fragment_2d(csh.fragment)
+      end
     end
 
     def release_gpu(renderer : Garnet::Graphics::DrawingRenderer) : Nil

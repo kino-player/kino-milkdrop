@@ -293,12 +293,25 @@ module Milkdrop
     # Compiles a MilkDrop HLSL `warp_` or `comp_` shader into a `Compiled` GPU
     # shader (GLSL + MSL + `Fragment2D`). Returns `nil` if *source* is blank or
     # cannot be transpiled cleanly (so callers can fall back gracefully).
+    @@compile_mutex = Mutex.new
+    @@compile_cache = Hash(Tuple(Bool, String), Compiled?).new
+
     def self.compile(source : String, *, is_warp : Bool, name : String = "") : Compiled?
       return nil if source.blank?
-      transpiler = Transpiler.new(source, is_warp: is_warp, name: name.empty? ? (is_warp ? "milkdrop_warp" : "milkdrop_comp") : name)
-      transpiler.compile
-    rescue
-      nil
+      key = {is_warp, source}
+      @@compile_mutex.synchronize do
+        return @@compile_cache[key] if @@compile_cache.has_key?(key)
+      end
+      compiled = begin
+        transpiler = Transpiler.new(source, is_warp: is_warp, name: name.empty? ? (is_warp ? "milkdrop_warp" : "milkdrop_comp") : name)
+        transpiler.compile
+      rescue
+        nil
+      end
+      @@compile_mutex.synchronize do
+        @@compile_cache[key] = compiled
+      end
+      compiled
     end
 
     # Value types tracked by the HLSL -> GLSL/MSL transpiler for strict type coercion.
