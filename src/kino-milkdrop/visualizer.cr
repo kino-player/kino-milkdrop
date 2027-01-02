@@ -2,6 +2,7 @@ require "garnet-graphics"
 require "./analyzer"
 require "./eel"
 require "./shader"
+require "./gpu_shader"
 require "./preset"
 
 module Milkdrop
@@ -36,6 +37,13 @@ module Milkdrop
     @shape_pfs : Array(EEL::Program) = Array.new(4) { EEL::Program.new([] of EEL::Inst) }
     @warp_shader : Shader::Program = Shader.compile("")
     @comp_shader : Shader::Program = Shader.compile("")
+    @gpu_warp_shader : GpuShader::Compiled? = nil
+    @gpu_comp_shader : GpuShader::Compiled? = nil
+    @gpu_warp_failed : Bool = false
+    @gpu_comp_failed : Bool = false
+    @shader_rng = Random.new(0x1337_5EED_u64)
+    @rand_preset : Tuple(Float32, Float32, Float32, Float32) = {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32}
+    @rand_frame : Tuple(Float32, Float32, Float32, Float32) = {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32}
 
     # Pre-resolved EEL variable slot IDs (zero hash lookups per frame)
     @s_time = 0; @s_frame = 0; @s_fps = 0; @s_progress = 0
@@ -365,6 +373,16 @@ module Milkdrop
       @pp_prog = EEL.compile(preset.per_pixel_code, @ctx)
       @warp_shader = Shader.compile(preset.warp_shader_code)
       @comp_shader = Shader.compile(preset.comp_shader_code)
+      @gpu_warp_shader = GpuShader.compile(preset.warp_shader_code, is_warp: true, name: "md_warp_#{preset.name.hash}")
+      @gpu_comp_shader = GpuShader.compile(preset.comp_shader_code, is_warp: false, name: "md_comp_#{preset.name.hash}")
+      @gpu_warp_failed = false
+      @gpu_comp_failed = false
+      @rand_preset = {
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+      }
 
       4.times do |i|
         w = preset.custom_waves[i]
@@ -766,6 +784,14 @@ module Milkdrop
         0.5_f32 + 0.5_f32 * Math.sin(t * 0.17_f32),
       ))
       ctx.set(prog.s_hue_shader, Shader::Vec4.v4(1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32))
+      @rand_frame = {
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+      }
+      ctx.set(prog.s_rand_frame, Shader::Vec4.v4(@rand_frame[0], @rand_frame[1], @rand_frame[2], @rand_frame[3]))
+      ctx.set(prog.s_rand_preset, Shader::Vec4.v4(@rand_preset[0], @rand_preset[1], @rand_preset[2], @rand_preset[3]))
       32.times { |i| ctx.set(prog.q_slots[i], Shader::Vec4.scalar(@ctx.get(@q_slots[i]).to_f32)) }
     end
 

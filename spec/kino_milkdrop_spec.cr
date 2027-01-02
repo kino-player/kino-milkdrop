@@ -168,6 +168,153 @@ describe Milkdrop do
       comp_luma = (0...(comp_px.size // 4)).sum { |i| comp_px[i * 4].to_f64 + comp_px[i * 4 + 1].to_f64 + comp_px[i * 4 + 2].to_f64 } / (comp_px.size // 4)
       comp_luma.should be > base_luma + 400.0
     end
+
+    it "supports #define macros, helper functions, float2x2/mul, noise samplers, and tex3D on CPU" do
+      src = <<-HLSL
+        #define BOOST 0.5
+        #define SAT(x) saturate(x)
+
+        float3 helper_tint(float2 p) {
+          float2x2 rot = float2x2(0.0, -1.0, 1.0, 0.0);
+          float2 rp = mul(rot, p);
+          return float3(abs(rp.x), abs(rp.y), BOOST);
+        }
+
+        shader_body {
+          float1 s = 1.0;
+          float3 n2 = tex2D(sampler_noise_lq, uv * 4.0 + rand_frame.xy).xyz;
+          float3 n3 = tex3D(sampler_noisevol_lq, float3(uv, time * 0.1)).xyz;
+          float3 pw = tex2D(sampler_pw_main, uv).xyz;
+          float3 fc = tex2D(sampler_fc_main, uv).xyz;
+          float d = ddx(uv.x) + ddy(uv.y);
+          ret = SAT(helper_tint(uv - 0.5) * s + (n2 + n3) * 0.2 + (pw + fc) * 0.1 + d);
+        }
+      HLSL
+
+      prog = Milkdrop::Shader.compile(src)
+      prog.empty?.should be_false
+      prog.uses_noise?.should be_true
+
+      buf = Bytes.new(16 * 16 * 4, 64_u8)
+      env = Milkdrop::Shader::SampleEnv.new(buf, 16, 16, true)
+      res = prog.eval_pixel(env, 0.75_f32, 0.25_f32, 0.75_f32, 0.25_f32, 0.5_f32, 0.0_f32)
+      res.x.should be > 0.1_f32
+      res.z.should be > 0.4_f32
+      res.x.should be <= 1.0_f32
+      res.y.should be <= 1.0_f32
+      res.z.should be <= 1.0_f32
+    end
+  end
+
+  describe Milkdrop::GpuShader do
+    it "transpiles warp_ and comp_ HLSL shaders to both GLSL 330 and MSL with blur, noise, #define, and helpers" do
+      warp_src = <<-HLSL
+        #define SCALE 0.92
+        #define GAIN(x) ((x) * 1.1)
+
+        float2 spin(float2 p) {
+          float2x2 m = float2x2(0.0, -1.0, 1.0, 0.0);
+          return mul(m, p);
+        }
+
+        shader_body {
+          float sample = lum(GetPixel(uv));
+          float mod = frac(sample * 2.0);
+          float2 dither_uv = uv_orig * texsize.xy * texsize_noise_lq.zw + rand_frame.xy;
+          float3 n = tex2D(sampler_noise_lq, dither_uv).xyz;
+          float3 v = tex3D(sampler_noisevol_lq, float3(uv, time * 0.05)).xyz;
+          float3 c = tex2D(sampler_pw_main, uv + spin(uv_orig - 0.5) * 0.01).xyz;
+          ret = GAIN(lerp(c, GetBlur1(uv), 0.25) * SCALE + (n + v - 1.0) * 0.05 + mod * 0.01);
+          ret = pow(ret, float3(0.9, 0.8, 0.7));
+          ret = saturate(ret);
+        }
+      HLSL
+
+      compiled = Milkdrop::GpuShader.compile(warp_src, is_warp: true, name: "test_warp")
+      compiled.should_not be_nil
+      sh = compiled.not_nil!
+
+      sh.is_warp?.should be_true
+      sh.uses_blur1?.should be_true
+      sh.uses_blur2?.should be_false
+      sh.uses_blur3?.should be_false
+      sh.uses_blur?.should be_true
+      sh.uses_noise?.should be_true
+
+      # Verify GLSL 330 core output
+      sh.glsl.should contain("#version 330 core")
+      sh.glsl.should contain("garnet_block4")
+      sh.glsl.should contain("garnet_sampler0")
+      sh.glsl.should contain("garnet_sampler1")
+      sh.glsl.should contain("garnet_sampler5")
+      sh.glsl.should contain("md_blur1")
+      sh.glsl.should contain("md_noise2d")
+      sh.glsl.should contain("md_noise3d")
+      sh.glsl.should contain("md_tex_pw_main")
+      sh.glsl.should contain("md_v_sample")
+      sh.glsl.should contain("md_v_mod")
+      sh.glsl.should contain("0.92")
+
+      # Verify Metal Shading Language (MSL) output
+      sh.metal.should contain("#include <metal_stdlib>")
+      sh.metal.should contain("fragment float4 milkdrop_fragment")
+      sh.metal.should contain("texture(0)")
+      sh.metal.should contain("texture(1)")
+      sh.metal.should contain("texture(5)")
+      sh.metal.should contain("buffer(4)")
+      sh.metal.should contain("md_blur1")
+      sh.metal.should contain("md_noise2d")
+      sh.metal.should contain("md_noise3d")
+      sh.metal.should contain("md_v_sample")
+
+      # Verify Fragment2D, CanvasShader2D, UniformPacker, and CanvasShaderPass integration
+      sh.fragment.parameter_size.should eq(Milkdrop::GpuShader::PARAM_BYTE_SIZE)
+      sh.fragment.metal_function.should eq("milkdrop_fragment")
+      sh.to_canvas_shader.name.should eq("test_warp")
+
+      packer = Milkdrop::GpuShader::UniformPacker.new
+      params = packer.pack(
+        time: 1.5_f32, frame: 90.0_f32, fps: 60.0_f32, progress: 0.25_f32,
+        bass: 1.1_f32, mid: 0.8_f32, treb: 0.6_f32,
+        bass_att: 1.0_f32, mid_att: 0.7_f32, treb_att: 0.5_f32,
+        aspect_x: 1.0_f32, aspect_y: 0.5625_f32,
+        width: 1280.0_f32, height: 720.0_f32,
+        roam_cos: {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32},
+        roam_sin: {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32},
+        slow_roam_cos: {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32},
+        slow_roam_sin: {0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32},
+        hue_shader: {1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32},
+        rand_frame: {0.1_f32, 0.2_f32, 0.3_f32, 0.4_f32},
+        rand_preset: {0.5_f32, 0.6_f32, 0.7_f32, 0.8_f32},
+        q: Slice(Float32).new(32, 0.25_f32),
+        tex_wrap: true, decay: 0.96_f32, is_warp: true,
+      )
+      params.size.should eq(Milkdrop::GpuShader::PARAM_BYTE_SIZE)
+      pass = sh.pass(params)
+      pass.parameter_bytes.size.should eq(Milkdrop::GpuShader::PARAM_BYTE_SIZE)
+    end
+
+    it "tracks blur2/blur3 usage on comp_ shaders and returns nil for blank source" do
+      comp_src = <<-HLSL
+        shader_body {
+          float3 b = GetBlur2(uv) + GetBlur3(uv);
+          float3 c = tex2D(sampler_fc_main, uv).xyz;
+          ret = saturate(c + b * 0.5);
+        }
+      HLSL
+
+      compiled = Milkdrop::GpuShader.compile(comp_src, is_warp: false)
+      compiled.should_not be_nil
+      sh = compiled.not_nil!
+      sh.is_warp?.should be_false
+      sh.uses_blur1?.should be_false
+      sh.uses_blur2?.should be_true
+      sh.uses_blur3?.should be_true
+      sh.uses_blur?.should be_true
+
+      Milkdrop::GpuShader.compile("", is_warp: true).should be_nil
+      Milkdrop::GpuShader.blur_downsample_fragment.parameter_size.should eq(16)
+    end
   end
 
   describe Milkdrop::AudioAnalyzer do

@@ -5,6 +5,12 @@ module Milkdrop
   class Visualizer
     @gpu_tex_a : Garnet::Graphics::Texture? = nil
     @gpu_tex_b : Garnet::Graphics::Texture? = nil
+    @gpu_comp_tex : Garnet::Graphics::Texture? = nil
+    @gpu_blur_1 : Garnet::Graphics::Texture? = nil
+    @gpu_blur_2 : Garnet::Graphics::Texture? = nil
+    @gpu_blur_3 : Garnet::Graphics::Texture? = nil
+    @gpu_blur_atlas : Garnet::Graphics::Texture? = nil
+    @gpu_noise_tex : Garnet::Graphics::Texture? = nil
     @gpu_has_prev : Bool = false
     @gpu_material : Garnet::Graphics::Material? = nil
     @gpu_width : Int32 = 0
@@ -12,6 +18,9 @@ module Milkdrop
     @gpu_warp_positions : Garnet::Graphics::Stream(Float32)? = nil
     @gpu_warp_indices : Garnet::Graphics::Stream(UInt32)? = nil
     @gpu_linear_sampler = Garnet::Graphics::Sampler.new(Garnet::Graphics::Filter::Linear)
+    @gpu_uniform_packer = GpuShader::UniformPacker.new
+    @gpu_q_buf = Slice(Float32).new(32, 0.0_f32)
+    @gpu_blur_param_bytes = Bytes.new(16)
 
     # Full GPU-accelerated MilkDrop render pass at arbitrary native resolution
     # (e.g. 4K/5K Retina at 60–120fps with minimal CPU usage).
@@ -101,34 +110,43 @@ module Milkdrop
       prev = @gpu_has_prev ? @gpu_tex_a : nil
       dest = @gpu_tex_b.not_nil!
 
-      # 2. Feedback warp pass (GPU hardware bilinear warp over 32x24 mesh)
+      @rand_frame = {
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+        @shader_rng.rand.to_f32,
+      }
+
+      # 2. Feedback warp pass (GPU warp_ shader or hardware bilinear warp over 32x24 mesh)
+      warp_shader_used = false
       if prev
         ensure_gpu_warp_topology!
-        uv_arr = Array(Float32).new(@mesh_u.size * 2)
-        @mesh_u.size.times do |i|
-          u = @mesh_u[i]
-          v = @mesh_v[i]
-          if preset.tex_wrap
-            u = u - u.floor
-            v = v - v.floor
-          else
-            u = u.clamp(0.0_f32, 1.0_f32)
-            v = v.clamp(0.0_f32, 1.0_f32)
+        if (warp_sh = @gpu_warp_shader) && !@gpu_warp_failed
+          # Raw unwrapped UVs so the GPU fragment shader handles wrap/clamp cleanly without seam artifacts
+          raw_uvs = Array(Float32).new(@mesh_u.size * 2)
+          @mesh_u.size.times do |i|
+            raw_uvs << @mesh_u[i] << @mesh_v[i]
           end
-          uv_arr << u << v
+          warp_mesh = Garnet::Graphics::Mesh.new(
+            @gpu_warp_positions.not_nil!,
+            Garnet::Graphics::Stream(Float32).new(raw_uvs),
+            @gpu_warp_indices.not_nil!,
+          )
+          temp_meshes << warp_mesh
+          blur_atlas = warp_sh.uses_blur? ? update_gpu_blur_atlas(renderer, prev, w, h, warp_sh.uses_blur1?, warp_sh.uses_blur2?, warp_sh.uses_blur3?) : nil
+          noise_tex = ensure_gpu_noise_texture!
+          params = pack_gpu_shader_params(preset, fps, raw_bass, raw_mid, raw_treb, aspect_x, aspect_y, w, h, pf_decay, is_warp: true)
+          warp_pass = warp_sh.pass(params, blur_atlas: blur_atlas, noise_tex: noise_tex)
+          warp_mat = Garnet::Graphics::Material.new(
+            Garnet::Graphics::TextureRegion.new(prev),
+            @gpu_linear_sampler,
+            effect: warp_pass,
+          )
+          draws << Garnet::Graphics::Draw.new(warp_mesh, warp_mat, proj, Garnet::Graphics::DirectBlend::SourceOver, transient: true)
+          warp_shader_used = true
+        else
+          append_gpu_default_warp(draws, temp_meshes, prev, proj, preset, pf_decay)
         end
-        warp_mesh = Garnet::Graphics::Mesh.new(
-          @gpu_warp_positions.not_nil!,
-          Garnet::Graphics::Stream(Float32).new(uv_arr),
-          @gpu_warp_indices.not_nil!,
-        )
-        temp_meshes << warp_mesh
-        warp_mat = Garnet::Graphics::Material.new(
-          Garnet::Graphics::TextureRegion.new(prev),
-          @gpu_linear_sampler,
-          tint: Garnet::Color.new(pf_decay, pf_decay, pf_decay, 1.0_f32),
-        )
-        draws << Garnet::Graphics::Draw.new(warp_mesh, warp_mat, proj, Garnet::Graphics::DirectBlend::SourceOver, transient: true)
 
         # 3. Video Echo pass
         echo_a = preset.video_echo_alpha.to_f32
@@ -179,34 +197,307 @@ module Milkdrop
       # 7. Built-in Waveform
       append_gpu_builtin_wave(draws, temp_meshes, temp_textures, proj, preset, analyzer, w, h)
 
-      # Render all passes in-place into the persistent ping-pong GPU texture (zero texture alloc/dealloc)
-      ops = Array(Garnet::Graphics::DrawingOp).new(draws.size)
-      draws.each { |d| ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d)) }
-      renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(ops), dest, samples: 1)
+      # Render all passes in-place into the persistent ping-pong GPU texture (zero texture alloc/dealloc).
+      # If a custom GPU warp shader fails compilation on this backend, gracefully fall back to default warp.
+      begin
+        ops = Array(Garnet::Graphics::DrawingOp).new(draws.size)
+        draws.each { |d| ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d)) }
+        renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(ops), dest, samples: 1)
+      rescue ex
+        if warp_shader_used && prev
+          @gpu_warp_failed = true
+          fallback_draws = [] of Garnet::Graphics::Draw
+          append_gpu_default_warp(fallback_draws, temp_meshes, prev, proj, preset, pf_decay)
+          draws[1..].each { |d| fallback_draws << d } if draws.size > 1
+          ops = Array(Garnet::Graphics::DrawingOp).new(fallback_draws.size)
+          fallback_draws.each { |d| ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d)) }
+          renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(ops), dest, samples: 1)
+        else
+          raise ex
+        end
+      end
 
       # Release transient per-frame meshes and vertex-tint textures
       temp_meshes.each { |m| renderer.release(m) }
       temp_textures.each { |t| renderer.release(t) }
 
-      # Swap ping-pong buffers so @gpu_tex_a holds the latest rendered frame
+      # Swap ping-pong buffers so @gpu_tex_a holds the latest un-comped feedback frame
       @gpu_tex_a, @gpu_tex_b = @gpu_tex_b, @gpu_tex_a
       @gpu_has_prev = true
-      mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(dest), @gpu_linear_sampler)
+
+      # 8. Optional GPU comp_ post-process shader (renders into separate @gpu_comp_tex
+      # so it never pollutes next frame's warp feedback buffer)
+      output_tex = dest
+      if (comp_sh = @gpu_comp_shader) && !@gpu_comp_failed
+        begin
+          comp_tex = ensure_gpu_comp_texture!(renderer, w, h)
+          blur_atlas = comp_sh.uses_blur? ? update_gpu_blur_atlas(renderer, dest, w, h, comp_sh.uses_blur1?, comp_sh.uses_blur2?, comp_sh.uses_blur3?) : nil
+          noise_tex = ensure_gpu_noise_texture!
+          params = pack_gpu_shader_params(preset, fps, raw_bass, raw_mid, raw_treb, aspect_x, aspect_y, w, h, pf_decay, is_warp: false)
+          comp_pass = comp_sh.pass(params, blur_atlas: blur_atlas, noise_tex: noise_tex)
+          comp_mat = Garnet::Graphics::Material.new(
+            Garnet::Graphics::TextureRegion.new(dest),
+            @gpu_linear_sampler,
+            effect: comp_pass,
+          )
+          comp_draw = Garnet::Graphics::Draw.new(Garnet::Graphics::Drawing::QUAD, comp_mat, proj, Garnet::Graphics::DirectBlend::SourceOver, transient: true)
+          comp_ops = [Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(comp_draw)).as(Garnet::Graphics::DrawingOp)]
+          renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(comp_ops), comp_tex, samples: 1)
+          output_tex = comp_tex
+        rescue
+          @gpu_comp_failed = true
+        end
+      end
+
+      mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(output_tex), @gpu_linear_sampler)
       @gpu_material = mat
       mat
     end
 
     def release_gpu(renderer : Garnet::Graphics::DrawingRenderer) : Nil
-      if tex = @gpu_tex_a
-        renderer.release(tex)
-        @gpu_tex_a = nil
+      {@gpu_tex_a, @gpu_tex_b, @gpu_comp_tex, @gpu_blur_1, @gpu_blur_2, @gpu_blur_3, @gpu_blur_atlas, @gpu_noise_tex}.each do |tex|
+        renderer.release(tex) if tex
       end
-      if tex = @gpu_tex_b
-        renderer.release(tex)
-        @gpu_tex_b = nil
-      end
+      @gpu_tex_a = nil
+      @gpu_tex_b = nil
+      @gpu_comp_tex = nil
+      @gpu_blur_1 = nil
+      @gpu_blur_2 = nil
+      @gpu_blur_3 = nil
+      @gpu_blur_atlas = nil
+      @gpu_noise_tex = nil
       @gpu_has_prev = false
       @gpu_material = nil
+    end
+
+    private def append_gpu_default_warp(
+      draws : Array(Garnet::Graphics::Draw),
+      temp_meshes : Array(Garnet::Graphics::Mesh),
+      prev : Garnet::Graphics::Texture,
+      proj : Garnet::Math::Mat4,
+      preset : Preset,
+      pf_decay : Float32,
+    ) : Nil
+      uv_arr = Array(Float32).new(@mesh_u.size * 2)
+      @mesh_u.size.times do |i|
+        u = @mesh_u[i]
+        v = @mesh_v[i]
+        if preset.tex_wrap
+          u = u - u.floor
+          v = v - v.floor
+        else
+          u = u.clamp(0.0_f32, 1.0_f32)
+          v = v.clamp(0.0_f32, 1.0_f32)
+        end
+        uv_arr << u << v
+      end
+      warp_mesh = Garnet::Graphics::Mesh.new(
+        @gpu_warp_positions.not_nil!,
+        Garnet::Graphics::Stream(Float32).new(uv_arr),
+        @gpu_warp_indices.not_nil!,
+      )
+      temp_meshes << warp_mesh
+      warp_mat = Garnet::Graphics::Material.new(
+        Garnet::Graphics::TextureRegion.new(prev),
+        @gpu_linear_sampler,
+        tint: Garnet::Color.new(pf_decay, pf_decay, pf_decay, 1.0_f32),
+      )
+      draws << Garnet::Graphics::Draw.new(warp_mesh, warp_mat, proj, Garnet::Graphics::DirectBlend::SourceOver, transient: true)
+    end
+
+    private def ensure_gpu_noise_texture! : Garnet::Graphics::Texture
+      @gpu_noise_tex ||= Garnet::Graphics::Texture.new(
+        Garnet::Graphics::Image.new(
+          Shader::NOISE_SIZE,
+          Shader::NOISE_SIZE,
+          Shader.noise_bytes,
+          color_space: Garnet::Graphics::ColorSpace::Linear,
+        )
+      )
+    end
+
+    private def ensure_gpu_comp_texture!(renderer : Garnet::Graphics::DrawingRenderer, w : Int32, h : Int32) : Garnet::Graphics::Texture
+      @gpu_comp_tex ||= begin
+        target = Garnet::Graphics::RenderTarget.new(w, h)
+        bg = [Garnet::Graphics::Draw.new(
+          Garnet::Graphics::Drawing::QUAD,
+          Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(Garnet::Graphics::Drawing.white), tint: Garnet::Color::BLACK),
+          Garnet::Math::Mat4.identity.translate(-1_f32, 1_f32).scale(2_f32, -2_f32),
+        )]
+        renderer.render(bg, target)
+      end
+    end
+
+    private def alloc_gpu_blank_texture(renderer : Garnet::Graphics::DrawingRenderer, w : Int32, h : Int32) : Garnet::Graphics::Texture
+      target = Garnet::Graphics::RenderTarget.new(w, h)
+      bg = [Garnet::Graphics::Draw.new(
+        Garnet::Graphics::Drawing::QUAD,
+        Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(Garnet::Graphics::Drawing.white), tint: Garnet::Color::BLACK),
+        Garnet::Math::Mat4.identity.translate(-1_f32, 1_f32).scale(2_f32, -2_f32),
+      )]
+      renderer.render(bg, target)
+    end
+
+    # Builds the GPU blur pyramid (`blur1` half-res, `blur2` quarter-res, `blur3` eighth-res)
+    # via 9-tap Gaussian downsample passes and packs all three into `@gpu_blur_atlas` (slot 1).
+    private def update_gpu_blur_atlas(
+      renderer : Garnet::Graphics::DrawingRenderer,
+      src : Garnet::Graphics::Texture,
+      w : Int32,
+      h : Int32,
+      need1 : Bool,
+      need2 : Bool,
+      need3 : Bool,
+    ) : Garnet::Graphics::Texture
+      b1_w = {w // 2, 16}.max
+      b1_h = {h // 2, 16}.max
+      b2_w = {w // 4, 8}.max
+      b2_h = {h // 4, 8}.max
+      b3_w = {w // 8, 4}.max
+      b3_h = {h // 8, 4}.max
+
+      b1 = @gpu_blur_1 ||= alloc_gpu_blank_texture(renderer, b1_w, b1_h)
+      b2 = @gpu_blur_2 ||= alloc_gpu_blank_texture(renderer, b2_w, b2_h)
+      b3 = @gpu_blur_3 ||= alloc_gpu_blank_texture(renderer, b3_w, b3_h)
+      atlas = @gpu_blur_atlas ||= alloc_gpu_blank_texture(renderer, b1_w * 2, b1_h)
+
+      run_gpu_blur_downsample(renderer, src, b1, w, h, b1_w, b1_h)
+      if need2 || need3
+        run_gpu_blur_downsample(renderer, b1, b2, b1_w, b1_h, b2_w, b2_h)
+      end
+      if need3
+        run_gpu_blur_downsample(renderer, b2, b3, b2_w, b2_h, b3_w, b3_h)
+      end
+
+      # Pack blur1 [0..b1_w, 0..b1_h], blur2 [b1_w..b1_w+b2_w, 0..b2_h], blur3 [b1_w..b1_w+b3_w, b2_h..b2_h+b3_h]
+      ops = [] of Garnet::Graphics::DrawingOp
+      d1 = Garnet::Graphics::Draw.new(
+        Garnet::Graphics::Drawing::QUAD,
+        Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(b1), @gpu_linear_sampler),
+        Garnet::Math::Mat4.identity.scale(b1_w.to_f32, b1_h.to_f32),
+        Garnet::Graphics::DirectBlend::SourceOver,
+        transient: true,
+      )
+      ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d1))
+
+      if need2 || need3
+        d2 = Garnet::Graphics::Draw.new(
+          Garnet::Graphics::Drawing::QUAD,
+          Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(b2), @gpu_linear_sampler),
+          Garnet::Math::Mat4.identity.translate(b1_w.to_f32, 0_f32).scale(b2_w.to_f32, b2_h.to_f32),
+          Garnet::Graphics::DirectBlend::SourceOver,
+          transient: true,
+        )
+        ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d2))
+      end
+
+      if need3
+        d3 = Garnet::Graphics::Draw.new(
+          Garnet::Graphics::Drawing::QUAD,
+          Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(b3), @gpu_linear_sampler),
+          Garnet::Math::Mat4.identity.translate(b1_w.to_f32, b2_h.to_f32).scale(b3_w.to_f32, b3_h.to_f32),
+          Garnet::Graphics::DirectBlend::SourceOver,
+          transient: true,
+        )
+        ops << Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(d3))
+      end
+
+      renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(ops), atlas, samples: 1)
+      atlas
+    end
+
+    private def run_gpu_blur_downsample(
+      renderer : Garnet::Graphics::DrawingRenderer,
+      src : Garnet::Graphics::Texture,
+      dst : Garnet::Graphics::Texture,
+      src_w : Int32,
+      src_h : Int32,
+      dst_w : Int32,
+      dst_h : Int32,
+    ) : Nil
+      IO::ByteFormat::LittleEndian.encode(1.5_f32 / {src_w, 1}.max.to_f32, @gpu_blur_param_bytes[0, 4])
+      IO::ByteFormat::LittleEndian.encode(1.5_f32 / {src_h, 1}.max.to_f32, @gpu_blur_param_bytes[4, 4])
+      IO::ByteFormat::LittleEndian.encode(0.0_f32, @gpu_blur_param_bytes[8, 4])
+      IO::ByteFormat::LittleEndian.encode(0.0_f32, @gpu_blur_param_bytes[12, 4])
+      params = Garnet::Graphics::ShaderParameters.new(BlurParamSlice.new(@gpu_blur_param_bytes))
+      pass = Garnet::Graphics::CanvasShaderPass.new(GpuShader.blur_downsample_fragment, params)
+      mat = Garnet::Graphics::Material.new(Garnet::Graphics::TextureRegion.new(src), @gpu_linear_sampler, effect: pass)
+      draw = Garnet::Graphics::Draw.new(
+        Garnet::Graphics::Drawing::QUAD,
+        mat,
+        Garnet::Math::Mat4.identity.scale(dst_w.to_f32, dst_h.to_f32),
+        Garnet::Graphics::DirectBlend::SourceOver,
+        transient: true,
+      )
+      ops = [Garnet::Graphics::PrimitiveOp.new(Garnet::Graphics::MeshPrimitive.new(draw)).as(Garnet::Graphics::DrawingOp)]
+      renderer.render_into_texture(Garnet::Graphics::Drawing.adopt(ops), dst, samples: 1)
+    end
+
+    private record BlurParamSlice, bytes : Bytes
+
+    private def pack_gpu_shader_params(
+      preset : Preset,
+      fps : Float64,
+      raw_bass : Float64,
+      raw_mid : Float64,
+      raw_treb : Float64,
+      aspect_x : Float64,
+      aspect_y : Float64,
+      w : Int32,
+      h : Int32,
+      pf_decay : Float32,
+      *,
+      is_warp : Bool,
+    ) : Garnet::Graphics::ShaderParameters
+      t = @time.to_f32
+      32.times { |i| @gpu_q_buf[i] = @ctx.get(@q_slots[i]).to_f32 }
+      @gpu_uniform_packer.pack(
+        time: t,
+        frame: @frame_count.to_f32,
+        fps: fps.to_f32,
+        progress: (@preset_time / @cycle_interval).clamp(0.0, 1.0).to_f32,
+        bass: raw_bass.to_f32,
+        mid: raw_mid.to_f32,
+        treb: raw_treb.to_f32,
+        bass_att: @bass_avg.to_f32,
+        mid_att: @mid_avg.to_f32,
+        treb_att: @treb_avg.to_f32,
+        aspect_x: aspect_x.to_f32,
+        aspect_y: aspect_y.to_f32,
+        width: w.to_f32,
+        height: h.to_f32,
+        roam_cos: {
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.31_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.43_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.57_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.71_f32),
+        },
+        roam_sin: {
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.31_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.43_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.57_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.71_f32),
+        },
+        slow_roam_cos: {
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.07_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.11_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.13_f32),
+          0.5_f32 + 0.5_f32 * Math.cos(t * 0.17_f32),
+        },
+        slow_roam_sin: {
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.07_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.11_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.13_f32),
+          0.5_f32 + 0.5_f32 * Math.sin(t * 0.17_f32),
+        },
+        hue_shader: {1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32},
+        rand_frame: @rand_frame,
+        rand_preset: @rand_preset,
+        q: @gpu_q_buf,
+        tex_wrap: preset.tex_wrap,
+        decay: pf_decay,
+        is_warp: is_warp,
+      )
     end
 
     private def seed_frame_context(
